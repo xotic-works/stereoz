@@ -46,6 +46,18 @@
 - **StereOZ Recap** — Monthly listening stats and summary view.
 
 ### Built-In Tools (v3.0.0-beta)
+- **Audio Effects (Real-Time DSP)** — Open from `Menu → Audio Effects...` or the **Effects** status pill in the main header banner:
+  - **Nightcore Mode** — Adjustable speed multiplier (`1.05×` – `1.60×`, default `1.25×`) with crisp 4-point cubic Hermite pitch-coupled varispeed resampling and live semitone readout.
+  - **Daycore Mode** — Adjustable speed multiplier (`0.55×` – `0.95×`, default `0.80×`) with pitch-coupled slowing. Nightcore and Daycore are mutually exclusive.
+  - **Stereo Reverb** — Real-time Freeverb-style Schroeder–Moorer algorithmic reverb (8 damped parallel combs + 4 series allpass diffusers per channel, stereo spread, DC blocker, soft limiter) with controls for **Enable/Disable**, **Room Size**, **Damping**, **Wet Level**, **Dry Level**, **Decay**, and built-in presets (*Default*, *Subtle Room*, *Concert Hall*, *Dreamy / Slowed+Reverb*, *Cathedral*).
+  - **Hybrid Bypass Architecture** — When all effects are disabled, StereOZ uses its original dual-deck gapless `QMediaPlayer` engine unchanged. Enabling any effect seamlessly hands off the current track and position to the dedicated FFmpeg + custom C++ DSP + `QAudioSink` pipeline with lock-free atomic parameter updates.
+  - Settings persist in `StereOZ.conf` (defaulting to bypassed).
+- **Mashup Songs** — Open from `Menu → Mashup Songs...` or right-click any library track to choose **Send to Mashup Track A** / **Send to Mashup Track B**:
+  - Supports **up to 2 simultaneous tracks** (**Track A** in purple, **Track B** in blue-teal), selectable from your local library (searchable picker) or via file browser. Original source files are never modified.
+  - Independent per-track controls: **Start/End trim** (interactive FFmpeg waveform trimmer with draggable handles), **Volume** (`0–150%`), **Mute**, **Playback Speed** (`0.50×–2.00×`), **Pitch** (`-12 to +12 st`), **Fade In** (`0–30 s`), and **Fade Out** (`0–30 s`) with visual ramp overlays.
+  - **Synchronized Dual-Track PCM Mixer** — Decodes and mixes Track A + Track B into a single `QAudioSink` output stream with soft-knee master limiting, micro-fade anti-click boundaries, unified timeline seeking, **Preview A / Preview B / Preview Both**, and **Master Volume** (`0–150%`).
+  - **Lossless WAV Export** — Export the mixed mashup asynchronously to **16-bit PCM**, **24-bit PCM**, or **32-bit IEEE Float** stereo WAV (`48 kHz`), with progress bar, cancellation, and strict overwrite protection against Track A/B source files.
+  - *Independent time-stretching and pitch-shifting is enabled automatically when `librubberband` is installed; otherwise Mashup falls back cleanly to coupled varispeed resampling.*
 - **Music Downloader** *(optional backend)* — Built-in GUI frontend for `yt-dlp` and `ffmpeg`:
   - URL verification via **Check Music** before downloading.
   - Toggleable **Fetch Thumbnail (Embed Cover)** and **Fetch Metadata** options.
@@ -76,6 +88,9 @@
 | Lyrics Card Studio |
 | :---: |
 | ![Lyrics Card Studio](docs/screenshots/card-studio.png) |
+
+*Audio Effects & Mashup Songs screenshots: placeholder (capture from a live desktop session).*
+
 ---
 
 ## Dependencies
@@ -90,17 +105,46 @@
 | Qt6 Base (Core, Gui, Widgets, Network, DBus, Concurrent) | `qt6-base-dev` | `qt6-base` |
 | Qt6 Multimedia | `qt6-multimedia-dev` | `qt6-multimedia` |
 | TagLib | `libtag1-dev` | `taglib` |
+| FFmpeg Libraries (`libavformat`, `libavcodec`, `libavutil`, `libswresample`) | `libavformat-dev libavcodec-dev libavutil-dev libswresample-dev` | `ffmpeg` |
 
 ### Optional (Feature Backends)
-You do **not** need these packages if you only want to play local music.
+You do **not** need these packages if you only want core local playback and real-time Audio Effects.
 
-| Tool | Required For | Debian / Ubuntu | Arch Linux |
+| Tool / Library | Required For | Debian / Ubuntu | Arch Linux |
 | :--- | :--- | :--- | :--- |
+| `librubberband` | Independent time-stretching & pitch-shifting in **Mashup Songs** (falls back to varispeed if absent) | `sudo apt install librubberband-dev` | `sudo pacman -S rubberband` |
 | `yt-dlp` | **Music Downloader** | `sudo apt install yt-dlp` | `sudo pacman -S yt-dlp` |
-| `ffmpeg` | **Music Downloader** & **Music Cutter** | `sudo apt install ffmpeg` | `sudo pacman -S ffmpeg` |
+| `ffmpeg` (CLI binary) | **Music Downloader** & **Music Cutter** | `sudo apt install ffmpeg` | `sudo pacman -S ffmpeg` |
 
 You can verify all required and optional dependencies at any time using the bundled checker script:
 
 ```bash
 chmod +x stereoz-checker.sh
 ./stereoz-checker.sh
+```
+
+---
+
+## Building & Testing
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure
+```
+
+To explicitly disable Rubber Band (build with varispeed fallback):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTEREOZ_ENABLE_RUBBERBAND=OFF
+```
+
+---
+
+## Known Limitations
+
+- **Mashup Export Format** — Initial export supports lossless stereo **WAV** (`16-bit PCM`, `24-bit PCM`, `32-bit Float`) at `48 kHz`. Compressed format exports (MP3/FLAC/OGG) are not yet included.
+- **Pitch Shifting Without Rubber Band** — If `librubberband` is not present at build time, Mashup pitch adjustment falls back to coupled varispeed resampling (changing pitch also changes speed).
+- **Gapless Playback with Active Effects** — Dual-deck gapless preloading is only active in bypass mode (`QMediaPlayer`). When Nightcore, Daycore, or Reverb is enabled, track transitions run cleanly through the FFmpeg DSP engine without standby preloading.
+- **Audio Visualizer** — The existing spectrum visualizer remains a lightweight playback-state visualizer and is not yet driven by live FFT analysis of the DSP output.
+

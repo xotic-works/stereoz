@@ -1,9 +1,12 @@
 #pragma once
 
+#include "audio_effects_dialog.hpp"
+#include "effects_audio_engine.hpp"
 #include "lyrics_editor_dialog.hpp"
 #include "library_store.hpp"
 #include "lyrics_fetcher.hpp"
 #include "lyricist_widget.hpp"
+#include "mashup_dialog.hpp"
 #include "mpris_service.hpp"
 #include "metadata.hpp"
 #include "recap_dialog.hpp"
@@ -51,10 +54,30 @@ namespace stereoz {
 
     private:
         EqConfig eqConfig_;
+        AudioEffectsConfig effectsConfig_;
         SyncServer syncServer_;
         VisualizerEqDialog *vizDialog_ = nullptr;
+        EffectsAudioEngine *effectsEngine_ = nullptr;
+        AudioEffectsDialog *effectsDialog_ = nullptr;
+        MashupDialog *mashupDialog_ = nullptr;
+        QPushButton *effectsBtn_ = nullptr;
 
         void hookDeckSignals(QMediaPlayer *deck);
+        void hookEffectsEngineSignals();
+        bool isUsingEffectsEngine() const;
+        bool isCurrentlyPlaying() const;
+        qint64 currentPositionMs() const;
+        qint64 currentDurationMs() const;
+        void playActive();
+        void pauseActive();
+        void stopActive();
+        void seekActiveMs(qint64 posMs);
+        void onEffectsConfigChanged(const AudioEffectsConfig &newCfg);
+        void updateEffectsButtonUi();
+        void openAudioEffectsDialog();
+        void openMashupDialog(int preloadSlot = -1, const TrackInfo *preloadTrack = nullptr);
+        void updatePlaybackStateUi(bool playing, const QString &mprisStatus);
+        void updatePositionUi(qint64 posMs, qint64 durMs);
         float currentLinearVolume() const;
         void applyVolumeToDecks(int volPercent);
         void setMutedBoth(bool muted);

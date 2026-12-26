@@ -91,6 +91,8 @@ namespace stereoz {
         standbyAudio_ = new QAudioOutput(this);
         standbyPlayer_->setAudioOutput(standbyAudio_);
 
+        effectsEngine_ = new EffectsAudioEngine(this);
+
         mpris_ = new MprisService(this);
         mpris_->registerService();
 
@@ -106,6 +108,7 @@ namespace stereoz {
 
         hookDeckSignals(player_);
         hookDeckSignals(standbyPlayer_);
+        hookEffectsEngineSignals();
 
         connect(mpris_, &MprisService::raiseRequested, this, [this]() { show(); raise(); activateWindow(); });
         connect(mpris_, &MprisService::quitRequested, this, [this]() {
@@ -114,25 +117,26 @@ namespace stereoz {
             saveSettings();
             QApplication::quit();
         });
-        connect(mpris_, &MprisService::playRequested, this, [this]() { if (hasCurrentTrack_) player_->play(); });
-        connect(mpris_, &MprisService::pauseRequested, this, [this]() { player_->pause(); });
+        connect(mpris_, &MprisService::playRequested, this, [this]() { if (hasCurrentTrack_) playActive(); });
+        connect(mpris_, &MprisService::pauseRequested, this, [this]() { pauseActive(); });
         connect(mpris_, &MprisService::playPauseRequested, this, &MainWindow::togglePlayPause);
-        connect(mpris_, &MprisService::stopRequested, this, [this]() { player_->stop(); });
+        connect(mpris_, &MprisService::stopRequested, this, [this]() { stopActive(); });
         connect(mpris_, &MprisService::nextRequested, this, [this]() { playNext(false); });
         connect(mpris_, &MprisService::prevRequested, this, &MainWindow::playPrev);
-        connect(mpris_, &MprisService::seekRequestedMs, this, [this](qint64 ms) { player_->setPosition(ms); });
+        connect(mpris_, &MprisService::seekRequestedMs, this, [this](qint64 ms) { seekActiveMs(ms); });
         connect(mpris_, &MprisService::volumeChangeRequested, this, [this](double v) {
             volumeSlider_->setValue(qRound(std::clamp(v, 0.0, 1.0) * 100.0));
         });
 
         syncPollTimer_.setInterval(90);
         connect(&syncPollTimer_, &QTimer::timeout, this, [this]() {
-            if (player_->playbackState() != QMediaPlayer::PlayingState) return;
-            lyricistWidget_->setPosition(player_->position(), player_->duration());
+            if (!isCurrentlyPlaying()) return;
+            const qint64 posMs = currentPositionMs();
+            const qint64 durMs = currentDurationMs();
+            lyricistWidget_->setPosition(posMs, durMs);
 
             if (hasCurrentTrack_) {
                 listenedMs_ += syncPollTimer_.interval();
-                const qint64 durMs = player_->duration();
                 const qint64 thresholdMs = (durMs > 0)
                 ? std::min<qint64>(30000, std::max<qint64>(5000, durMs / 2))
                 : 20000;
@@ -215,54 +219,33 @@ namespace stereoz {
 
     MainWindow::~MainWindow() {
         scanWatcher_.waitForFinished();
+        delete mashupDialog_;
+        mashupDialog_ = nullptr;
+        delete effectsDialog_;
+        effectsDialog_ = nullptr;
     }
 
     void MainWindow::hookDeckSignals(QMediaPlayer *deck) {
         connect(deck, &QMediaPlayer::playbackStateChanged, this, [this, deck](QMediaPlayer::PlaybackState st) {
-            if (deck != player_) return;
+            if (deck != player_ || isUsingEffectsEngine()) return;
             const bool playing = (st == QMediaPlayer::PlayingState);
-            const QIcon ic = QIcon::fromTheme(playing ? QStringLiteral("media-playback-pause")
-            : QStringLiteral("media-playback-start"),
-                                              style()->standardIcon(playing ? QStyle::SP_MediaPause : QStyle::SP_MediaPlay));
-            playBtn_->setIcon(ic);
-            if (miniPlayBtn_) miniPlayBtn_->setIcon(ic);
-            lyricistWidget_->setPlaybackState(playing);
-            if (vizDialog_) vizDialog_->setPlaying(playing);
-            mpris_->updatePlaybackStatus(st == QMediaPlayer::PlayingState ? QStringLiteral("Playing")
-            : st == QMediaPlayer::PausedState  ? QStringLiteral("Paused")
-            : QStringLiteral("Stopped"));
-            updateTrayMenu();
-            if (playing) {
-                syncPollTimer_.start();
-                if (gaplessEnabled_ && preloadedQueueIdx_ < 0 &&
-                    (player_->mediaStatus() == QMediaPlayer::LoadedMedia ||
-                    player_->mediaStatus() == QMediaPlayer::BufferedMedia)) {
-                    preloadNextForGapless();
-                    }
-            } else {
-                syncPollTimer_.stop();
-                sessionSaveAccumMs_ = 0;
-                saveSession();
+            const QString mStatus = playing ? QStringLiteral("Playing")
+                : (st == QMediaPlayer::PausedState ? QStringLiteral("Paused") : QStringLiteral("Stopped"));
+            updatePlaybackStateUi(playing, mStatus);
+            if (playing && gaplessEnabled_ && preloadedQueueIdx_ < 0 &&
+                (player_->mediaStatus() == QMediaPlayer::LoadedMedia ||
+                 player_->mediaStatus() == QMediaPlayer::BufferedMedia)) {
+                preloadNextForGapless();
             }
         });
 
         connect(deck, &QMediaPlayer::positionChanged, this, [this, deck](qint64 posMs) {
-            if (deck != player_) return;
-            if (!userSeeking_) {
-                seekSlider_->setValue(static_cast<int>(posMs));
-                if (miniSeekSlider_) miniSeekSlider_->setValue(static_cast<int>(posMs));
-            }
-            const QString curStr = formatDurationMs(posMs);
-            curTimeLabel_->setText(curStr);
-            if (miniTimeLabel_) {
-                miniTimeLabel_->setText(QStringLiteral("%1 / %2").arg(curStr, formatDurationMs(player_->duration())));
-            }
-            lyricistWidget_->setPosition(posMs, player_->duration());
-            mpris_->updatePositionMs(posMs);
+            if (deck != player_ || isUsingEffectsEngine()) return;
+            updatePositionUi(posMs, player_->duration());
         });
 
         connect(deck, &QMediaPlayer::durationChanged, this, [this, deck](qint64 durMs) {
-            if (deck != player_) return;
+            if (deck != player_ || isUsingEffectsEngine()) return;
             seekSlider_->setRange(0, static_cast<int>(durMs));
             if (miniSeekSlider_) miniSeekSlider_->setRange(0, static_cast<int>(durMs));
             totTimeLabel_->setText(formatDurationMs(durMs));
@@ -273,7 +256,7 @@ namespace stereoz {
         });
 
         connect(deck, &QMediaPlayer::mediaStatusChanged, this, [this, deck](QMediaPlayer::MediaStatus status) {
-            if (deck != player_) return;
+            if (deck != player_ || isUsingEffectsEngine()) return;
 
             if (pendingSeekAfterLoadMs_ > 0 &&
                 (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::BufferedMedia)) {
@@ -306,7 +289,7 @@ namespace stereoz {
         });
 
         connect(deck, &QMediaPlayer::errorOccurred, this, [this, deck](QMediaPlayer::Error, const QString &errStr) {
-            if (deck != player_) return;
+            if (deck != player_ || isUsingEffectsEngine()) return;
             if (hasCurrentTrack_) {
                 model_->markTrackError(currentTrack_.filePath, errStr);
                 currentTrack_.hasError = true;
@@ -325,17 +308,238 @@ namespace stereoz {
                                      QAudio::LinearVolumeScale);
     }
 
+    void MainWindow::hookEffectsEngineSignals() {
+        if (!effectsEngine_) return;
+        connect(effectsEngine_, &EffectsAudioEngine::playbackStateChanged, this, [this](EffectsAudioEngine::PlaybackState st) {
+            if (!isUsingEffectsEngine()) return;
+            const bool playing = (st == EffectsAudioEngine::PlaybackState::Playing);
+            const QString mStatus = playing ? QStringLiteral("Playing")
+                : (st == EffectsAudioEngine::PlaybackState::Paused ? QStringLiteral("Paused") : QStringLiteral("Stopped"));
+            updatePlaybackStateUi(playing, mStatus);
+        });
+        connect(effectsEngine_, &EffectsAudioEngine::positionChanged, this, [this](qint64 posMs) {
+            if (!isUsingEffectsEngine()) return;
+            updatePositionUi(posMs, effectsEngine_->durationMs());
+        });
+        connect(effectsEngine_, &EffectsAudioEngine::durationChanged, this, [this](qint64 durMs) {
+            if (!isUsingEffectsEngine()) return;
+            seekSlider_->setRange(0, static_cast<int>(durMs));
+            if (miniSeekSlider_) miniSeekSlider_->setRange(0, static_cast<int>(durMs));
+            totTimeLabel_->setText(formatDurationMs(durMs));
+            if (miniTimeLabel_) {
+                miniTimeLabel_->setText(QStringLiteral("%1 / %2").arg(formatDurationMs(effectsEngine_->positionMs()), formatDurationMs(durMs)));
+            }
+            lyricistWidget_->setPosition(effectsEngine_->positionMs(), durMs);
+        });
+        connect(effectsEngine_, &EffectsAudioEngine::endOfMedia, this, [this]() {
+            if (!isUsingEffectsEngine()) return;
+            if (hasCurrentTrack_ && !playCountedForCurrent_ && listenedMs_ >= 1500) {
+                playCountedForCurrent_ = true;
+                statsStore_.recordPlay(currentTrack_);
+            }
+            playNext(true);
+        });
+        connect(effectsEngine_, &EffectsAudioEngine::errorOccurred, this, [this](const QString &errStr) {
+            if (!isUsingEffectsEngine()) return;
+            if (hasCurrentTrack_) {
+                model_->markTrackError(currentTrack_.filePath, errStr);
+                currentTrack_.hasError = true;
+                currentTrack_.errorReason = errStr;
+                saveLibraryCache(currentDir_, model_->tracks());
+                writeErrorLogFile(model_->tracks());
+                updateDetailTab();
+            }
+            statusBar()->showMessage(QStringLiteral("Effects playback error: %1").arg(errStr), 6000);
+        });
+    }
+
+    bool MainWindow::isUsingEffectsEngine() const {
+        return effectsConfig_.anyActive() && effectsEngine_ != nullptr;
+    }
+
+    bool MainWindow::isCurrentlyPlaying() const {
+        if (isUsingEffectsEngine()) {
+            return effectsEngine_->playbackState() == EffectsAudioEngine::PlaybackState::Playing;
+        }
+        return player_->playbackState() == QMediaPlayer::PlayingState;
+    }
+
+    qint64 MainWindow::currentPositionMs() const {
+        if (isUsingEffectsEngine()) return effectsEngine_->positionMs();
+        return player_->position();
+    }
+
+    qint64 MainWindow::currentDurationMs() const {
+        if (isUsingEffectsEngine()) return effectsEngine_->durationMs();
+        return player_->duration();
+    }
+
+    void MainWindow::playActive() {
+        if (!hasCurrentTrack_) return;
+        if (isUsingEffectsEngine()) {
+            if (effectsEngine_->currentFilePath() != currentTrack_.filePath) {
+                effectsEngine_->loadTrack(currentTrack_.filePath, player_->position(), true);
+            } else {
+                effectsEngine_->play();
+            }
+        } else {
+            player_->play();
+        }
+    }
+
+    void MainWindow::pauseActive() {
+        if (isUsingEffectsEngine()) effectsEngine_->pause();
+        else player_->pause();
+    }
+
+    void MainWindow::stopActive() {
+        if (isUsingEffectsEngine()) effectsEngine_->stop();
+        else player_->stop();
+    }
+
+    void MainWindow::seekActiveMs(qint64 posMs) {
+        if (isUsingEffectsEngine()) effectsEngine_->seekMs(posMs);
+        else player_->setPosition(posMs);
+    }
+
+    void MainWindow::updatePlaybackStateUi(bool playing, const QString &mprisStatus) {
+        const QIcon ic = QIcon::fromTheme(playing ? QStringLiteral("media-playback-pause")
+            : QStringLiteral("media-playback-start"),
+                                          style()->standardIcon(playing ? QStyle::SP_MediaPause : QStyle::SP_MediaPlay));
+        playBtn_->setIcon(ic);
+        if (miniPlayBtn_) miniPlayBtn_->setIcon(ic);
+        lyricistWidget_->setPlaybackState(playing);
+        if (vizDialog_) vizDialog_->setPlaying(playing);
+        mpris_->updatePlaybackStatus(mprisStatus);
+        updateTrayMenu();
+        if (playing) {
+            syncPollTimer_.start();
+        } else {
+            syncPollTimer_.stop();
+            sessionSaveAccumMs_ = 0;
+            saveSession();
+        }
+    }
+
+    void MainWindow::updatePositionUi(qint64 posMs, qint64 durMs) {
+        if (!userSeeking_) {
+            seekSlider_->setValue(static_cast<int>(posMs));
+            if (miniSeekSlider_) miniSeekSlider_->setValue(static_cast<int>(posMs));
+        }
+        const QString curStr = formatDurationMs(posMs);
+        curTimeLabel_->setText(curStr);
+        if (miniTimeLabel_) {
+            miniTimeLabel_->setText(QStringLiteral("%1 / %2").arg(curStr, formatDurationMs(durMs)));
+        }
+        lyricistWidget_->setPosition(posMs, durMs);
+        mpris_->updatePositionMs(posMs);
+    }
+
+    void MainWindow::onEffectsConfigChanged(const AudioEffectsConfig &newCfg) {
+        const bool wasActive = effectsConfig_.anyActive();
+        const bool nowActive = newCfg.anyActive();
+        const qint64 savedPosMs = currentPositionMs();
+        const bool wasPlaying = isCurrentlyPlaying();
+
+        effectsConfig_ = newCfg;
+        if (effectsEngine_) {
+            effectsEngine_->setEffectsConfig(effectsConfig_);
+            effectsEngine_->setVolume(currentLinearVolume());
+            effectsEngine_->setMuted(audioOutput_->isMuted());
+        }
+
+        if (!wasActive && nowActive) {
+            // Seamless handoff: QMediaPlayer -> EffectsAudioEngine
+            invalidateGaplessPreload();
+            player_->pause();
+            player_->stop();
+            if (hasCurrentTrack_ && effectsEngine_) {
+                effectsEngine_->loadTrack(currentTrack_.filePath, savedPosMs, wasPlaying);
+            }
+            statusBar()->showMessage(QStringLiteral("Audio Effects enabled (real-time DSP active)."), 3000);
+        } else if (wasActive && !nowActive) {
+            // Seamless handoff: EffectsAudioEngine -> native gapless QMediaPlayer
+            if (effectsEngine_) effectsEngine_->stop();
+            if (hasCurrentTrack_) {
+                pendingSeekAfterLoadMs_ = savedPosMs > 0 ? savedPosMs : -1;
+                player_->setSource(QUrl::fromLocalFile(currentTrack_.filePath));
+                if (wasPlaying) player_->play();
+            }
+            statusBar()->showMessage(QStringLiteral("Audio Effects bypassed (native gapless playback)."), 3000);
+        }
+
+        updateEffectsButtonUi();
+        saveSettings();
+    }
+
+    void MainWindow::updateEffectsButtonUi() {
+        if (!effectsBtn_) return;
+        QStringList tags;
+        if (effectsConfig_.speedMode == SpeedEffectMode::Nightcore) {
+            tags << QStringLiteral("NC %1×").arg(effectsConfig_.nightcoreSpeed, 0, 'f', 2);
+        } else if (effectsConfig_.speedMode == SpeedEffectMode::Daycore) {
+            tags << QStringLiteral("DC %1×").arg(effectsConfig_.daycoreSpeed, 0, 'f', 2);
+        }
+        if (effectsConfig_.reverbEnabled) {
+            tags << QStringLiteral("Rev");
+        }
+        if (tags.isEmpty()) {
+            effectsBtn_->setText(QStringLiteral("Effects"));
+            effectsBtn_->setChecked(false);
+            effectsBtn_->setToolTip(QStringLiteral("Audio Effects (Nightcore, Daycore, Reverb) — Bypassed"));
+        } else {
+            effectsBtn_->setText(QStringLiteral("FX: %1").arg(tags.join(QStringLiteral("+"))));
+            effectsBtn_->setChecked(true);
+            effectsBtn_->setToolTip(QStringLiteral("Active Audio Effects: %1 (click to configure)").arg(tags.join(QStringLiteral(" + "))));
+        }
+    }
+
+    void MainWindow::openAudioEffectsDialog() {
+        if (!effectsDialog_) {
+            effectsDialog_ = new AudioEffectsDialog(
+                effectsConfig_,
+                [this](const AudioEffectsConfig &updated) {
+                    onEffectsConfigChanged(updated);
+                },
+                nullptr);
+            effectsDialog_->setWindowFlag(Qt::Window, true);
+        } else {
+            effectsDialog_->setConfig(effectsConfig_);
+        }
+        effectsDialog_->show();
+        effectsDialog_->raise();
+        effectsDialog_->activateWindow();
+    }
+
+    void MainWindow::openMashupDialog(int preloadSlot, const TrackInfo *preloadTrack) {
+        if (!mashupDialog_) {
+            mashupDialog_ = new MashupDialog(
+                [this]() { return model_ ? model_->tracks() : QVector<TrackInfo>{}; },
+                [this]() { pauseActive(); },
+                nullptr);
+            mashupDialog_->setWindowFlag(Qt::Window, true);
+        }
+        if (preloadSlot >= 0 && preloadSlot <= 1 && preloadTrack) {
+            mashupDialog_->loadTrackIntoSlot(preloadSlot, *preloadTrack);
+        }
+        mashupDialog_->show();
+        mashupDialog_->raise();
+        mashupDialog_->activateWindow();
+    }
+
     void MainWindow::applyVolumeToDecks(int volPercent) {
         const float linear = QAudio::convertVolume(volPercent / 100.0f,
                                                    QAudio::LogarithmicVolumeScale,
                                                    QAudio::LinearVolumeScale);
         audioOutput_->setVolume(linear);
         standbyAudio_->setVolume(linear);
+        if (effectsEngine_) effectsEngine_->setVolume(linear);
     }
 
     void MainWindow::setMutedBoth(bool muted) {
         audioOutput_->setMuted(muted);
         standbyAudio_->setMuted(muted);
+        if (effectsEngine_) effectsEngine_->setMuted(muted);
     }
 
     void MainWindow::buildMenus() {
@@ -448,12 +652,16 @@ namespace stereoz {
                                                                     if (qt.filePath == oldPath) qt.filePath = newPath;
                                                                 }
                                                                 if (currentTrack_.filePath == oldPath) {
-                                                                    const qint64 pos = player_->position();
-                                                                    const bool wasPlaying = (player_->playbackState() == QMediaPlayer::PlayingState);
+                                                                    const qint64 pos = currentPositionMs();
+                                                                    const bool wasPlaying = isCurrentlyPlaying();
                                                                     currentTrack_.filePath = newPath;
-                                                                    pendingSeekAfterLoadMs_ = pos;
-                                                                    player_->setSource(QUrl::fromLocalFile(newPath));
-                                                                    if (wasPlaying) player_->play();
+                                                                    if (isUsingEffectsEngine()) {
+                                                                        effectsEngine_->loadTrack(newPath, pos, wasPlaying);
+                                                                    } else {
+                                                                        pendingSeekAfterLoadMs_ = pos;
+                                                                        player_->setSource(QUrl::fromLocalFile(newPath));
+                                                                        if (wasPlaying) player_->play();
+                                                                    }
                                                                 }
                                                                 if (!currentDir_.isEmpty()) startScan(currentDir_);
                                                             }
@@ -516,12 +724,22 @@ namespace stereoz {
                                                         }
                                                     });
 
+                                menuRoot->addAction(QIcon::fromTheme(QStringLiteral("preferences-desktop-sound")),
+                                                    QStringLiteral("Audio Effects (Nightcore / Daycore / Reverb)..."), this, [this]() {
+                                                        openAudioEffectsDialog();
+                                                    });
+
+                                menuRoot->addAction(QIcon::fromTheme(QStringLiteral("audio-x-generic")),
+                                                    QStringLiteral("Mashup Songs..."), this, [this]() {
+                                                        openMashupDialog();
+                                                    });
+
                                 menuRoot->addAction(QIcon::fromTheme(QStringLiteral("audio-volume-high")),
                                                     QStringLiteral("Visualizer && 10-Band EQ..."), this, [this]() {
                                                         if (!vizDialog_) {
                                                             vizDialog_ = new VisualizerEqDialog(
                                                                 eqConfig_,
-                                                                player_->playbackState() == QMediaPlayer::PlayingState,
+                                                                isCurrentlyPlaying(),
                                                                                                 [this](const EqConfig &updated) {
                                                                                                     eqConfig_ = updated;
                                                                                                     auto s = makeAppSettings();
@@ -534,7 +752,7 @@ namespace stereoz {
                                                                                                 nullptr);
                                                             vizDialog_->setWindowFlag(Qt::Window, true);
                                                         }
-                                                        vizDialog_->setPlaying(player_->playbackState() == QMediaPlayer::PlayingState);
+                                                        vizDialog_->setPlaying(isCurrentlyPlaying());
                                                         vizDialog_->show();
                                                         vizDialog_->raise();
                                                         vizDialog_->activateWindow();
@@ -565,7 +783,8 @@ namespace stereoz {
                                                                 currentExtMeta_ = metadata::readExtendedMeta(path);
                                                                 updateCurrentSongHeader();
                                                                 updateDetailTab();
-                                                                player_->setSource(QUrl::fromLocalFile(path));
+                                                                if (isUsingEffectsEngine()) effectsEngine_->loadTrack(path, 0, false);
+                                                                else player_->setSource(QUrl::fromLocalFile(path));
                                                             }
                                                             if (!currentDir_.isEmpty()) startScan(currentDir_);
                                                         });
@@ -583,7 +802,7 @@ namespace stereoz {
                                                                 st.artist = hasCurrentTrack_ ? currentTrack_.displayArtist() : QStringLiteral("—");
                                                                 st.album = hasCurrentTrack_ ? currentTrack_.displayAlbum() : QString();
                                                                 st.filePath = hasCurrentTrack_ ? currentTrack_.filePath : QString();
-                                                                st.playing = (player_->playbackState() == QMediaPlayer::PlayingState);
+                                                                st.playing = isCurrentlyPlaying();
                                                                 return st;
                                                             },
                                                             [this](const QString &cmd) {
@@ -689,6 +908,16 @@ namespace stereoz {
         miniBtn->setFixedWidth(34);
         connect(miniBtn, &QPushButton::clicked, this, &MainWindow::enterMiniMode);
 
+        effectsBtn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("preferences-desktop-sound")),
+                                      QStringLiteral("Effects"), hdrFrame);
+        effectsBtn_->setCheckable(true);
+        effectsBtn_->setToolTip(QStringLiteral("Audio Effects (Nightcore, Daycore, Reverb) — Bypassed"));
+        connect(effectsBtn_, &QPushButton::clicked, this, [this]() {
+            effectsBtn_->setChecked(effectsConfig_.anyActive());
+            openAudioEffectsDialog();
+        });
+
+        hdrBtnRow->addWidget(effectsBtn_);
         hdrBtnRow->addWidget(lyricistToggleBtn_);
         hdrBtnRow->addWidget(miniBtn);
         hdrActions->addLayout(hdrBtnRow);
@@ -1001,7 +1230,7 @@ namespace stereoz {
                             connect(seekSlider_, &QSlider::sliderPressed, this, [this]() { userSeeking_ = true; });
                             connect(seekSlider_, &QSlider::sliderReleased, this, [this]() {
                                 userSeeking_ = false;
-                                player_->setPosition(seekSlider_->value());
+                                seekActiveMs(seekSlider_->value());
                             });
                             seekRow->addWidget(curTimeLabel_);
                             seekRow->addWidget(seekSlider_, 1);
@@ -1026,7 +1255,7 @@ namespace stereoz {
 
                             connect(prevBtn_, &QPushButton::clicked, this, &MainWindow::playPrev);
                             connect(playBtn_, &QPushButton::clicked, this, &MainWindow::togglePlayPause);
-                            connect(stopBtn_, &QPushButton::clicked, this, [this]() { player_->stop(); });
+                            connect(stopBtn_, &QPushButton::clicked, this, [this]() { stopActive(); });
                             connect(nextBtn_, &QPushButton::clicked, this, [this]() { playNext(false); });
                             connect(shuffleBtn_, &QPushButton::clicked, this, &MainWindow::toggleShuffle);
                             connect(repeatBtn_, &QPushButton::clicked, this, &MainWindow::cycleRepeat);
@@ -1065,7 +1294,7 @@ namespace stereoz {
                             connect(lyricistWidget_, &LyricistWidget::playPauseRequested, this, &MainWindow::togglePlayPause);
                             connect(lyricistWidget_, &LyricistWidget::prevRequested, this, &MainWindow::playPrev);
                             connect(lyricistWidget_, &LyricistWidget::nextRequested, this, [this]() { playNext(false); });
-                            connect(lyricistWidget_, &LyricistWidget::seekRequested, this, [this](qint64 pos) { player_->setPosition(pos); });
+                            connect(lyricistWidget_, &LyricistWidget::seekRequested, this, [this](qint64 pos) { seekActiveMs(pos); });
                             connect(lyricistWidget_, &LyricistWidget::fetchLyricsRequested, this, &MainWindow::requestOnlineLyrics);
                             connect(lyricistWidget_, &LyricistWidget::loadLrcFileRequested, this, &MainWindow::loadExternalLyricsFile);
                             connect(lyricistWidget_, &LyricistWidget::backgroundConfigChanged, this, [this](const LyricistBgConfig &) {
@@ -1103,7 +1332,7 @@ namespace stereoz {
                             connect(miniSeekSlider_, &QSlider::sliderPressed, this, [this]() { userSeeking_ = true; });
                             connect(miniSeekSlider_, &QSlider::sliderReleased, this, [this]() {
                                 userSeeking_ = false;
-                                player_->setPosition(miniSeekSlider_->value());
+                                seekActiveMs(miniSeekSlider_->value());
                             });
                             miniTimeLabel_ = new QLabel(QStringLiteral("0:00 / 0:00"), miniPage_);
                             QFont mdf = miniTimeLabel_->font();
@@ -1188,11 +1417,11 @@ namespace stereoz {
 
                     auto *scLeft = new QShortcut(QKeySequence(Qt::Key_Left), this);
                     connect(scLeft, &QShortcut::activated, this, [this]() {
-                        if (!searchEdit_->hasFocus()) player_->setPosition(std::max<qint64>(0, player_->position() - 5000));
+                        if (!searchEdit_->hasFocus()) seekActiveMs(std::max<qint64>(0, currentPositionMs() - 5000));
                     });
                         auto *scRight = new QShortcut(QKeySequence(Qt::Key_Right), this);
                         connect(scRight, &QShortcut::activated, this, [this]() {
-                            if (!searchEdit_->hasFocus()) player_->setPosition(std::min<qint64>(player_->duration(), player_->position() + 5000));
+                            if (!searchEdit_->hasFocus()) seekActiveMs(std::min<qint64>(currentDurationMs(), currentPositionMs() + 5000));
                         });
     }
 
@@ -1275,6 +1504,19 @@ namespace stereoz {
             if (parsed.size() == 10) eqConfig_.bands = parsed;
         }
 
+        const int effMode = std::clamp(s.value(QStringLiteral("effects/speedMode"), 0).toInt(), 0, 2);
+        effectsConfig_.speedMode = static_cast<SpeedEffectMode>(effMode);
+        effectsConfig_.nightcoreSpeed = std::clamp(s.value(QStringLiteral("effects/nightcoreSpeed"), 1.25).toFloat(), 1.05f, 1.60f);
+        effectsConfig_.daycoreSpeed = std::clamp(s.value(QStringLiteral("effects/daycoreSpeed"), 0.80).toFloat(), 0.55f, 0.95f);
+        effectsConfig_.reverbEnabled = s.value(QStringLiteral("effects/reverbEnabled"), false).toBool();
+        effectsConfig_.reverbRoomSize = std::clamp(s.value(QStringLiteral("effects/reverbRoomSize"), 0.55).toFloat(), 0.0f, 1.0f);
+        effectsConfig_.reverbDamping = std::clamp(s.value(QStringLiteral("effects/reverbDamping"), 0.45).toFloat(), 0.0f, 1.0f);
+        effectsConfig_.reverbWet = std::clamp(s.value(QStringLiteral("effects/reverbWet"), 0.30).toFloat(), 0.0f, 1.0f);
+        effectsConfig_.reverbDry = std::clamp(s.value(QStringLiteral("effects/reverbDry"), 0.85).toFloat(), 0.0f, 1.0f);
+        effectsConfig_.reverbDecay = std::clamp(s.value(QStringLiteral("effects/reverbDecay"), 0.55).toFloat(), 0.0f, 1.0f);
+        if (effectsEngine_) effectsEngine_->setEffectsConfig(effectsConfig_);
+        updateEffectsButtonUi();
+
         updateVolumeIcon();
     }
 
@@ -1303,6 +1545,16 @@ namespace stereoz {
         QStringList bandStrs;
         for (int b : eqConfig_.bands) bandStrs << QString::number(b);
         s.setValue(QStringLiteral("eq/bands"), bandStrs.join(QLatin1Char(',')));
+
+        s.setValue(QStringLiteral("effects/speedMode"), static_cast<int>(effectsConfig_.speedMode));
+        s.setValue(QStringLiteral("effects/nightcoreSpeed"), static_cast<double>(effectsConfig_.nightcoreSpeed));
+        s.setValue(QStringLiteral("effects/daycoreSpeed"), static_cast<double>(effectsConfig_.daycoreSpeed));
+        s.setValue(QStringLiteral("effects/reverbEnabled"), effectsConfig_.reverbEnabled);
+        s.setValue(QStringLiteral("effects/reverbRoomSize"), static_cast<double>(effectsConfig_.reverbRoomSize));
+        s.setValue(QStringLiteral("effects/reverbDamping"), static_cast<double>(effectsConfig_.reverbDamping));
+        s.setValue(QStringLiteral("effects/reverbWet"), static_cast<double>(effectsConfig_.reverbWet));
+        s.setValue(QStringLiteral("effects/reverbDry"), static_cast<double>(effectsConfig_.reverbDry));
+        s.setValue(QStringLiteral("effects/reverbDecay"), static_cast<double>(effectsConfig_.reverbDecay));
         s.sync();
     }
 
@@ -1316,7 +1568,7 @@ namespace stereoz {
         QJsonObject obj;
         obj.insert(QStringLiteral("version"), 1);
         obj.insert(QStringLiteral("activeFilePath"), hasCurrentTrack_ ? currentTrack_.filePath : QString());
-        obj.insert(QStringLiteral("positionMs"), hasCurrentTrack_ ? player_->position() : 0);
+        obj.insert(QStringLiteral("positionMs"), hasCurrentTrack_ ? currentPositionMs() : 0);
         obj.insert(QStringLiteral("currentQueueIdx"), currentQueueIdx_);
         obj.insert(QStringLiteral("activeTabIdx"), rightTabs_->currentIndex());
 
@@ -1396,7 +1648,11 @@ namespace stereoz {
         refreshQueueListWidget();
         updateTrayMenu();
 
-        player_->setSource(QUrl::fromLocalFile(currentTrack_.filePath));
+        if (isUsingEffectsEngine()) {
+            effectsEngine_->loadTrack(currentTrack_.filePath, savedPosMs > 1000 ? savedPosMs : 0, false);
+        } else {
+            player_->setSource(QUrl::fromLocalFile(currentTrack_.filePath));
+        }
         if (savedPosMs > 1000) {
             curTimeLabel_->setText(formatDurationMs(savedPosMs));
             if (miniTimeLabel_) {
@@ -1432,7 +1688,7 @@ namespace stereoz {
     }
 
     void MainWindow::preloadNextForGapless() {
-        if (!gaplessEnabled_ || queue_.isEmpty()) return;
+        if (!gaplessEnabled_ || isUsingEffectsEngine() || queue_.isEmpty()) return;
         const int nextIdx = peekNextQueueIndex();
         if (nextIdx < 0 || nextIdx >= queue_.size()) {
             invalidateGaplessPreload();
@@ -1596,8 +1852,12 @@ namespace stereoz {
         refreshQueueListWidget();
         updateTrayMenu();
 
-        player_->setSource(QUrl::fromLocalFile(currentTrack_.filePath));
-        player_->play();
+        if (isUsingEffectsEngine()) {
+            effectsEngine_->loadTrack(currentTrack_.filePath, 0, true);
+        } else {
+            player_->setSource(QUrl::fromLocalFile(currentTrack_.filePath));
+            player_->play();
+        }
         saveSession();
         statusBar()->showMessage(QStringLiteral("Playing: %1 — %2").arg(currentTrack_.displayTitle(), currentTrack_.displayArtist()));
     }
@@ -1607,8 +1867,8 @@ namespace stereoz {
             if (!queue_.isEmpty()) playTrackAtQueueIndex(0);
             return;
         }
-        if (player_->playbackState() == QMediaPlayer::PlayingState) player_->pause();
-        else player_->play();
+        if (isCurrentlyPlaying()) pauseActive();
+        else playActive();
     }
 
     void MainWindow::playNext(bool fromAutoEnd) {
@@ -1616,8 +1876,8 @@ namespace stereoz {
         if (fromAutoEnd && repeatMode_ == RepeatMode::One && currentQueueIdx_ >= 0) {
             playCountedForCurrent_ = false;
             listenedMs_ = 0;
-            player_->setPosition(0);
-            player_->play();
+            seekActiveMs(0);
+            playActive();
             return;
         }
         if (shuffle_ && queue_.size() > 1) {
@@ -1634,7 +1894,7 @@ namespace stereoz {
         if (nextIdx >= queue_.size()) {
             if (repeatMode_ == RepeatMode::All || !fromAutoEnd) nextIdx = 0;
             else {
-                player_->stop();
+                stopActive();
                 return;
             }
         }
@@ -1643,8 +1903,8 @@ namespace stereoz {
 
     void MainWindow::playPrev() {
         if (queue_.isEmpty()) return;
-        if (player_->position() > 4000) {
-            player_->setPosition(0);
+        if (currentPositionMs() > 4000) {
+            seekActiveMs(0);
             return;
         }
         int prevIdx = currentQueueIdx_ - 1;
@@ -1805,12 +2065,16 @@ namespace stereoz {
                             if (qt.filePath == oldPath) qt.filePath = newPath;
                         }
                         if (hasCurrentTrack_ && currentTrack_.filePath == oldPath) {
-                            const qint64 pos = player_->position();
-                            const bool wasPlaying = (player_->playbackState() == QMediaPlayer::PlayingState);
+                            const qint64 pos = currentPositionMs();
+                            const bool wasPlaying = isCurrentlyPlaying();
                             currentTrack_.filePath = newPath;
-                            pendingSeekAfterLoadMs_ = pos;
-                            player_->setSource(QUrl::fromLocalFile(newPath));
-                            if (wasPlaying) player_->play();
+                            if (isUsingEffectsEngine()) {
+                                effectsEngine_->loadTrack(newPath, pos, wasPlaying);
+                            } else {
+                                pendingSeekAfterLoadMs_ = pos;
+                                player_->setSource(QUrl::fromLocalFile(newPath));
+                                if (wasPlaying) player_->play();
+                            }
                         }
                         if (!currentDir_.isEmpty()) startScan(currentDir_);
                     } else {
@@ -1848,6 +2112,14 @@ namespace stereoz {
                     playlistCombo_->setCurrentIndex(idx);
                     rightTabs_->setCurrentIndex(1);
                 }
+            });
+
+            menu.addSeparator();
+            menu.addAction(QIcon::fromTheme(QStringLiteral("audio-x-generic")), QStringLiteral("Send to Mashup Track A"), this, [this, picks]() {
+                openMashupDialog(0, &picks.first());
+            });
+            menu.addAction(QIcon::fromTheme(QStringLiteral("audio-x-generic")), QStringLiteral("Send to Mashup Track B"), this, [this, picks]() {
+                openMashupDialog(1, &picks.first());
             });
 
             menu.addSeparator();
@@ -2127,7 +2399,7 @@ namespace stereoz {
 
     void MainWindow::updateTrayMenu() {
         if (!trayIcon_) return;
-        const bool playing = (player_->playbackState() == QMediaPlayer::PlayingState);
+        const bool playing = isCurrentlyPlaying();
         if (trayNowPlayingAction_) {
             trayNowPlayingAction_->setText(hasCurrentTrack_
             ? QStringLiteral("%1 — %2").arg(currentTrack_.displayTitle(), currentTrack_.displayArtist())

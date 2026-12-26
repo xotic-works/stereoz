@@ -104,6 +104,10 @@ if command -v pkg-config >/dev/null 2>&1; then
     check_pkg_req "Qt6DBus"       "Qt6 DBus (MPRIS)"
     check_pkg_req "Qt6Concurrent" "Qt6 Concurrent"
     check_pkg_req "taglib"        "TagLib"
+    check_pkg_req "libavformat"   "FFmpeg libavformat"
+    check_pkg_req "libavcodec"    "FFmpeg libavcodec"
+    check_pkg_req "libavutil"     "FFmpeg libavutil"
+    check_pkg_req "libswresample" "FFmpeg libswresample"
 else
     fail "Library checks" "skipped because pkg-config is missing"
 fi
@@ -111,6 +115,11 @@ printf "\n"
 
 # 3. Optional Dependencies (Feature Backends)
 printf "${C_BOLD}3. Optional Dependencies (Not required for local playback)${C_RESET}\n"
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists rubberband 2>/dev/null; then
+    ok "Rubber Band Library" "(v$(pkg-config --modversion rubberband 2>/dev/null || echo "installed"))"
+else
+    opt "Rubber Band Library" "missing — Mashup Songs will use varispeed pitch fallback"
+fi
 check_cmd_opt "yt-dlp" "yt-dlp" "needed only for Music Downloader"
 check_cmd_opt "ffmpeg" "ffmpeg" "needed for Music Downloader & Music Cutter"
 printf "\n"
@@ -124,17 +133,18 @@ else
     printf "\nQuick install hints:\n"
     printf "  Debian / Ubuntu:\n"
     printf "    sudo apt install build-essential cmake ninja-build pkg-config \\\\\n"
-    printf "      qt6-base-dev qt6-multimedia-dev libtag1-dev\n"
+    printf "      qt6-base-dev qt6-multimedia-dev libtag1-dev \\\\\n"
+    printf "      libavformat-dev libavcodec-dev libavutil-dev libswresample-dev\n"
     printf "  Arch Linux:\n"
-    printf "    sudo pacman -S base-devel cmake ninja pkgconf qt6-base qt6-multimedia taglib\n"
+    printf "    sudo pacman -S base-devel cmake ninja pkgconf qt6-base qt6-multimedia taglib ffmpeg\n"
 fi
 
 if [[ "$MISSING_OPTIONAL" -gt 0 ]]; then
     printf "\n${C_YELLOW}Note:${C_RESET} %d optional backend(s) missing.\n" "$MISSING_OPTIONAL"
-    printf "  Local music playback works fine without them.\n"
-    printf "  To enable Music Downloader & Music Cutter:\n"
-    printf "    Debian / Ubuntu : sudo apt install yt-dlp ffmpeg\n"
-    printf "    Arch Linux      : sudo pacman -S yt-dlp ffmpeg\n"
+    printf "  Core local playback & Audio Effects work fine without them.\n"
+    printf "  To enable independent Mashup pitch shifting, Music Downloader & Music Cutter:\n"
+    printf "    Debian / Ubuntu : sudo apt install librubberband-dev yt-dlp ffmpeg\n"
+    printf "    Arch Linux      : sudo pacman -S rubberband yt-dlp ffmpeg\n"
 fi
 
 exit "$MISSING_REQUIRED"

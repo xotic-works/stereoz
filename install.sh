@@ -111,9 +111,18 @@ if command -v pkg-config >/dev/null 2>&1; then
     check_pkg "Qt6DBus"       "Qt6 DBus"
     check_pkg "Qt6Concurrent" "Qt6 Concurrent"
     check_pkg "taglib"        "TagLib"
+    check_pkg "libavformat"   "FFmpeg libavformat"
+    check_pkg "libavcodec"    "FFmpeg libavcodec"
+    check_pkg "libavutil"     "FFmpeg libavutil"
+    check_pkg "libswresample" "FFmpeg libswresample"
 fi
 
-# Optional runtime backends (warning only, does not abort build)
+# Optional runtime/feature backends (warning only, does not abort build)
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists rubberband 2>/dev/null; then
+    ok "Optional: Rubber Band (v$(pkg-config --modversion rubberband 2>/dev/null || echo "installed"))"
+else
+    warn "Optional: librubberband not found (Mashup pitch shifting will use varispeed fallback)"
+fi
 if command -v yt-dlp >/dev/null 2>&1; then
     ok "Optional: yt-dlp ($(command -v yt-dlp))"
 else
@@ -131,10 +140,11 @@ if [[ "$MISSING" -gt 0 ]]; then
 Install missing dependencies first:
   Debian / Ubuntu:
     sudo apt install build-essential cmake ninja-build pkg-config \
-      qt6-base-dev qt6-multimedia-dev libtag1-dev
+      qt6-base-dev qt6-multimedia-dev libtag1-dev \
+      libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
 
   Arch Linux:
-    sudo pacman -S base-devel cmake ninja pkgconf qt6-base qt6-multimedia taglib
+    sudo pacman -S base-devel cmake ninja pkgconf qt6-base qt6-multimedia taglib ffmpeg
 EOF
     die "Aborting: ${MISSING} required dependenc(ies) missing."
 fi
