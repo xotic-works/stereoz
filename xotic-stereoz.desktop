@@ -1,0 +1,20 @@
+[Desktop Entry]
+Categories=AudioVideo;Audio;Player;Qt;
+Comment[en_US]=Lightweight Qt6 local music player with Lyricist Mode, StereOZ Recap, and Tag Editor
+Comment=Lightweight Qt6 local music player with Lyricist Mode, StereOZ Recap, and Tag Editor
+Exec=/usr/local/bin/xotic-stereoz %f
+GenericName[en_US]=Music Player
+GenericName=Music Player
+Icon=/usr/share/applications/X.Otic/stereoz.svg
+Keywords=music;audio;player;lyrics;lrc;recap;stereoz;xotic;
+MimeType=audio/x-ms-wma;audio/vnd.wave;audio/ogg;audio/mpeg;audio/mp4;audio/mp4;audio/flac;audio/aac;
+Name[en_US]=X.Otic : StereOZ
+Name=X.Otic : StereOZ
+Path=
+StartupNotify=true
+Terminal=false
+TerminalOptions=
+TryExec=/usr/local/bin/xotic-stereoz
+Type=Application
+X-KDE-SubstituteUID=false
+X-KDE-Username=
