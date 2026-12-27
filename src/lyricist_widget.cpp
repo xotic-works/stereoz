@@ -343,7 +343,7 @@ namespace stereoz {
         topBar->addWidget(logoLabel_);
         topBar->addSpacing(6);
 
-        auto *brandLbl = new QLabel(QStringLiteral("X.Otic : StereOZ  •  Lyricist Mode"), this);
+        auto *brandLbl = new QLabel(QStringLiteral("StereOZ  •  Lyricist Mode"), this);
         brandLbl->setStyleSheet(QStringLiteral("color: rgba(255,255,255,155); font-weight: 600; letter-spacing: 0.5px;"));
         topBar->addWidget(brandLbl);
 
